@@ -7,11 +7,11 @@
 - Назначать админов может только владелец (OWNER_ID).
 
 Переменные окружения:
-  BOT_TOKEN        токен от @BotFather                       (обязательно)
-  OWNER_ID         ваш Telegram ID, только цифры              (обязательно)
+  BOT_TOKEN        8833152097:AAFbTZCZ-7OUbyf-SJXecD1m0yptLunWVtg                     
+  OWNER_ID         6038925455            
   TIMEZONE         часовой пояс, по умолчанию Europe/Moscow
-  POSTS_CHAT_ID    (необязательно) id группы для приглашений
-  RESULTS_CHAT_ID  (необязательно) id группы для результатов
+  POSTS_CHAT_ID    @seria_a_sls
+  RESULTS_CHAT_ID  -5518309508
   GIST_ID, GIST_TOKEN  (необязательно) облачная копия данных
   REPORT_USER      (необязательно) куда отписываться, по умолчанию @SeriAAAA_bot
   PORT             порт для Render (подставляется сам)
