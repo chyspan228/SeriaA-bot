@@ -55,6 +55,8 @@ DEFAULT_DB = {
     "posts_chat": None,
     "results_chat": None,
     "report_user": None,
+    "teams": [],
+    "slot_count": 8,
 }
 db = copy.deepcopy(DEFAULT_DB)
 _lock = threading.Lock()
@@ -110,6 +112,9 @@ def load():
         except Exception:
             log.exception("Не удалось прочитать %s", DATA_FILE)
     db = {**copy.deepcopy(DEFAULT_DB), **(data or {})}
+    if len(db.get("teams") or []) > int(db.get("slot_count") or 0):
+        db["slot_count"] = min(MAX_SLOTS, len(db["teams"]))
+    fit_slots()
 
 
 def save():
@@ -125,6 +130,21 @@ def save():
 
 
 # ───────────────────────── утилиты ─────────────────────────
+
+MAX_SLOTS = 40
+
+
+def fit_slots():
+    """Приводит список команд-слотов к заданному количеству слотов."""
+    n = max(2, min(MAX_SLOTS, int(db.get("slot_count") or 8)))
+    t = [x or "" for x in db.get("teams", [])]
+    db["slot_count"] = n
+    db["teams"] = (t + [""] * n)[:n]
+
+
+def filled_teams() -> list:
+    return [t for t in db["teams"] if t]
+
 
 
 def esc(s) -> str:
@@ -190,16 +210,22 @@ def parse_when(text: str):
     return None
 
 
+def m_teams(m: dict) -> list:
+    """Команды матча (поддерживает и старый формат t1/t2)."""
+    return m.get("teams") or [m["t1"], m["t2"]]
+
+
 def invite_text(m: dict, bot_username: str) -> str:
     target = db.get("report_user") or REPORT_DEFAULT
-    key1 = " 🔑" if m["key"] == 1 else ""
-    key2 = " 🔑" if m["key"] == 2 else ""
+    lines = []
+    for i, t in enumerate(m_teams(m), 1):
+        key = " 🔑" if m["key"] == i else ""
+        lines.append(f"{esc(t)} - ✅ или ❌{key}")
     return (
         "<b>Приглашение на отписи</b>\n\n"
-        f"{esc(m['t1'])} - ✅ или ❌{key1}\n\n"
-        f"{esc(m['t2'])} - ✅ или ❌{key2}\n\n"
-        "🔑 — команда создаёт приватный сервер\n\n"
-        f"{esc(target)} куда отписываться"
+        + "\n\n".join(lines)
+        + "\n\n🔑 — команда создаёт приватный сервер\n\n"
+        + f"{esc(target)} куда отписываться"
     )
 
 
@@ -210,10 +236,11 @@ def match_line(m: dict) -> str:
         st = "⏭ пропущено"
     else:
         st = "⏳ ждёт"
-    key = {1: m["t1"], 2: m["t2"]}.get(m["key"])
-    key_s = f"\n🔑 приват: {esc(key)}" if key else ""
+    teams = m_teams(m)
+    key_s = f"\n🔑 приват: {esc(teams[m['key'] - 1])}" if 1 <= m["key"] <= len(teams) else ""
+    names = " 🆚 ".join(f"<b>{esc(t)}</b>" for t in teams)
     return (
-        f"#{m['id']} <b>{esc(m['t1'])}</b> 🆚 <b>{esc(m['t2'])}</b>{key_s}\n"
+        f"#{m['id']} {names}{key_s}\n"
         f"🕒 матч {fmt(m['start'])}, приглашение {fmt(m['publish_at'])} — {st}"
     )
 
@@ -245,6 +272,7 @@ def main_menu(uid: int) -> InlineKeyboardMarkup:
         rows += [
             [Btn("➕ Создать матч", callback_data="new")],
             [Btn("📋 Матчи", callback_data="list")],
+            [Btn("🏷 Команды", callback_data="teams")],
             [Btn("⚙️ Настройки", callback_data="settings")],
         ]
     if is_owner(uid):
@@ -337,6 +365,11 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         q.data = "list"
         await on_cb(update, ctx)
 
+    elif d == "teams":
+        if not is_admin(uid):
+            return
+        await show_teams(update)
+
     elif d == "settings":
         if not is_admin(uid):
             return
@@ -360,6 +393,178 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not is_owner(uid):
             return
         await show(update, admins_text(), BACK_KB)
+
+
+TA_NAME, SC_NUM, SL_NAME = 20, 21, 22
+
+
+async def show_teams(update: Update):
+    fit_slots()
+    teams = db["teams"]
+    lines = "\n".join(f"{i + 1}. {esc(t) if t else '—'}" for i, t in enumerate(teams))
+    text = (
+        f"🏷 <b>Команды</b>\n\nСлотов: {len(teams)}, заполнено: {len(filled_teams())}\n\n{lines}\n\n"
+        "Нажмите на слот, чтобы вписать или заменить команду."
+    )
+    rows = []
+    row = []
+    for i, t in enumerate(teams):
+        row.append(Btn(f"{i + 1} · {t or 'пусто'}", callback_data=f"slot:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(
+        [Btn("🔢 Кол-во слотов", callback_data="slotcount"), Btn("➕ Списком", callback_data="tadd")]
+    )
+    rows.append([Btn("⬅️ Меню", callback_data="menu")])
+    await show(update, text, InlineKeyboardMarkup(rows))
+
+
+# --- количество слотов ---
+
+
+async def sc_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer("Нет доступа", show_alert=True)
+        return ConversationHandler.END
+    await q.answer()
+    fit_slots()
+    kb = InlineKeyboardMarkup(
+        [
+            [Btn(str(n), callback_data=f"sc:{n}") for n in (4, 6, 8)],
+            [Btn(str(n), callback_data=f"sc:{n}") for n in (10, 12, 16)],
+            [Btn(str(n), callback_data=f"sc:{n}") for n in (20, 24, 32)],
+            [Btn("✖️ Отмена", callback_data="cancel")],
+        ]
+    )
+    await show(
+        update,
+        f"Сколько слотов под команды? Сейчас: {db['slot_count']}.\n"
+        f"Выберите кнопкой или напишите число от 2 до {MAX_SLOTS}.",
+        kb,
+    )
+    return SC_NUM
+
+
+async def _set_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE, n: int):
+    lost = len([t for t in db["teams"][n:] if t])
+    db["slot_count"] = n
+    fit_slots()
+    save()
+    if lost:
+        await ctx.bot.send_message(update.effective_chat.id, f"⚠️ Удалено команд из лишних слотов: {lost}")
+    await show_teams(update)
+    return ConversationHandler.END
+
+
+async def sc_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    return await _set_count(update, ctx, int(q.data.split(":")[1]))
+
+
+async def sc_txt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    t = update.message.text.strip()
+    if not t.isdigit() or not 2 <= int(t) <= MAX_SLOTS:
+        await update.message.reply_text(f"Нужно число от 2 до {MAX_SLOTS}.", reply_markup=CANCEL_KB)
+        return SC_NUM
+    return await _set_count(update, ctx, int(t))
+
+
+# --- один слот ---
+
+
+async def slot_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer("Нет доступа", show_alert=True)
+        return ConversationHandler.END
+    await q.answer()
+    fit_slots()
+    i = int(q.data.split(":")[1])
+    if i >= len(db["teams"]):
+        return ConversationHandler.END
+    ctx.user_data["slot"] = i
+    cur = db["teams"][i]
+    rows = []
+    if cur:
+        rows.append([Btn("🗑 Очистить слот", callback_data="sclr")])
+    rows.append([Btn("✖️ Отмена", callback_data="cancel")])
+    await show(
+        update,
+        f"Слот {i + 1}: {esc(cur) if cur else 'пусто'}\n\nНапишите название команды для этого слота.",
+        InlineKeyboardMarkup(rows),
+    )
+    return SL_NAME
+
+
+async def slot_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    i = ctx.user_data.get("slot")
+    name = update.message.text.strip()[:40]
+    if i is None or not name:
+        return SL_NAME
+    if any(t.lower() == name.lower() for j, t in enumerate(db["teams"]) if t and j != i):
+        await update.message.reply_text("Такая команда уже есть в другом слоте. Напишите другое название.", reply_markup=CANCEL_KB)
+        return SL_NAME
+    db["teams"][i] = name
+    save()
+    ctx.user_data.pop("slot", None)
+    await show_teams(update)
+    return ConversationHandler.END
+
+
+async def slot_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    i = ctx.user_data.pop("slot", None)
+    if i is not None and i < len(db["teams"]):
+        db["teams"][i] = ""
+        save()
+    await show_teams(update)
+    return ConversationHandler.END
+
+
+# --- добавить списком ---
+
+
+async def tadd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer("Нет доступа", show_alert=True)
+        return ConversationHandler.END
+    await q.answer()
+    await show(
+        update,
+        "Пришлите названия команд, по одной на строку. Они займут свободные слоты по порядку.",
+        CANCEL_KB,
+    )
+    return TA_NAME
+
+
+async def tadd_names(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    fit_slots()
+    existing = {t.lower() for t in db["teams"] if t}
+    added = skipped = 0
+    for line in update.message.text.splitlines():
+        name = line.strip()[:40]
+        if not name or name.lower() in existing:
+            continue
+        if "" not in db["teams"]:
+            skipped += 1
+            continue
+        db["teams"][db["teams"].index("")] = name
+        existing.add(name.lower())
+        added += 1
+    save()
+    msg = f"✅ Добавлено: {added}"
+    if skipped:
+        msg += f"\n⚠️ Не хватило слотов для {skipped} команд. Увеличьте количество слотов."
+    await update.message.reply_text(msg)
+    await show_teams(update)
+    return ConversationHandler.END
 
 
 def admins_text() -> str:
@@ -471,7 +676,29 @@ async def cmd_setuser(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ───────────────────────── создание матча ─────────────────────────
 
-T1, T2, KEY, WHEN, LEAD = range(5)
+TEAM, KEY, WHEN, LEAD = range(4)
+MAX_IN_MATCH = 8
+
+
+def teams_kb(prefix: str, exclude=()) -> InlineKeyboardMarkup:
+    ex = {e.lower() for e in exclude}
+    rows = []
+    row = []
+    for i, t in enumerate(db["teams"]):
+        if not t or t.lower() in ex:
+            continue
+        row.append(Btn(t, callback_data=f"{prefix}:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([Btn("✖️ Отмена", callback_data="cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def pick_hint() -> str:
+    return "Выберите кнопкой или напишите название." if filled_teams() else "Напишите название."
 
 
 async def new_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -480,29 +707,55 @@ async def new_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer("Нет доступа", show_alert=True)
         return ConversationHandler.END
     await q.answer()
-    ctx.user_data["m"] = {}
-    await show(update, "➕ <b>Новый матч</b>\n\nНазвание первой команды?", CANCEL_KB)
-    return T1
+    ctx.user_data["m"] = {"teams": [], "n": 2}
+    return await ask_team(update, ctx)
 
 
-async def got_t1(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    ctx.user_data["m"]["t1"] = update.message.text.strip()[:40]
-    await update.message.reply_text("Название второй команды?", reply_markup=CANCEL_KB)
-    return T2
-
-
-async def got_t2(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def ask_team(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = ctx.user_data["m"]
-    m["t2"] = update.message.text.strip()[:40]
-    kb = InlineKeyboardMarkup(
-        [
-            [Btn(f"🔑 {m['t1']}", callback_data="key:1")],
-            [Btn(f"🔑 {m['t2']}", callback_data="key:2")],
-            [Btn("Не указывать", callback_data="key:0")],
-            [Btn("✖️ Отмена", callback_data="cancel")],
-        ]
+    done = m["teams"]
+    chosen = f"\nУже выбраны: {esc(', '.join(done))}" if done else ""
+    await show(
+        update,
+        f"➕ <b>Новый матч</b>\n\nКоманда {len(done) + 1} из {m['n']}? {pick_hint()}{chosen}",
+        teams_kb("tp", exclude=done),
     )
-    await update.message.reply_text("Какая команда создаёт приватный сервер (🔑)?", reply_markup=kb)
+    return TEAM
+
+
+async def _add_team(update: Update, ctx: ContextTypes.DEFAULT_TYPE, name: str):
+    m = ctx.user_data["m"]
+    if name.lower() in {t.lower() for t in m["teams"]}:
+        await update.effective_message.reply_text("Эта команда уже выбрана. Выберите другую.", reply_markup=CANCEL_KB)
+        return TEAM
+    m["teams"].append(name)
+    if len(m["teams"]) < m["n"]:
+        return await ask_team(update, ctx)
+    return await ask_key(update, ctx)
+
+
+async def got_team_txt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    name = update.message.text.strip()[:40]
+    if not name:
+        return TEAM
+    return await _add_team(update, ctx, name)
+
+
+async def got_team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    i = int(q.data.split(":")[1])
+    if i >= len(db["teams"]) or not db["teams"][i]:
+        return TEAM
+    return await _add_team(update, ctx, db["teams"][i])
+
+
+async def ask_key(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    teams = ctx.user_data["m"]["teams"]
+    rows = [[Btn(f"🔑 {t}", callback_data=f"key:{i}")] for i, t in enumerate(teams, 1)]
+    rows.append([Btn("Не указывать", callback_data="key:0")])
+    rows.append([Btn("✖️ Отмена", callback_data="cancel")])
+    await show(update, "Какая команда создаёт приватный сервер (🔑)?", InlineKeyboardMarkup(rows))
     return KEY
 
 
@@ -562,8 +815,7 @@ async def finish_match(update: Update, ctx: ContextTypes.DEFAULT_TYPE, lead: int
     start = from_iso(d["start"])
     m = {
         "id": db["next_id"],
-        "t1": d["t1"],
-        "t2": d["t2"],
+        "teams": d["teams"],
         "key": d.get("key", 0),
         "start": d["start"],
         "lead": lead,
@@ -752,14 +1004,50 @@ def main():
         ConversationHandler(
             entry_points=[CallbackQueryHandler(new_start, pattern="^new$")],
             states={
-                T1: [MessageHandler(text_only, got_t1)],
-                T2: [MessageHandler(text_only, got_t2)],
-                KEY: [CallbackQueryHandler(got_key, pattern=r"^key:[012]$")],
+                TEAM: [
+                    CallbackQueryHandler(got_team_cb, pattern=r"^tp:\d+$"),
+                    MessageHandler(text_only, got_team_txt),
+                ],
+                KEY: [CallbackQueryHandler(got_key, pattern=r"^key:\d+$")],
                 WHEN: [MessageHandler(text_only, got_when)],
                 LEAD: [
                     CallbackQueryHandler(got_lead_cb, pattern=r"^lead:\d+$"),
                     MessageHandler(text_only, got_lead_txt),
                 ],
+            },
+            fallbacks=cancel_fallbacks,
+            allow_reentry=True,
+        )
+    )
+    app.add_handler(
+        ConversationHandler(
+            entry_points=[CallbackQueryHandler(tadd_start, pattern="^tadd$")],
+            states={TA_NAME: [MessageHandler(text_only, tadd_names)]},
+            fallbacks=cancel_fallbacks,
+            allow_reentry=True,
+        )
+    )
+    app.add_handler(
+        ConversationHandler(
+            entry_points=[CallbackQueryHandler(sc_start, pattern="^slotcount$")],
+            states={
+                SC_NUM: [
+                    CallbackQueryHandler(sc_cb, pattern=r"^sc:\d+$"),
+                    MessageHandler(text_only, sc_txt),
+                ]
+            },
+            fallbacks=cancel_fallbacks,
+            allow_reentry=True,
+        )
+    )
+    app.add_handler(
+        ConversationHandler(
+            entry_points=[CallbackQueryHandler(slot_start, pattern=r"^slot:\d+$")],
+            states={
+                SL_NAME: [
+                    CallbackQueryHandler(slot_clear, pattern="^sclr$"),
+                    MessageHandler(text_only, slot_name),
+                ]
             },
             fallbacks=cancel_fallbacks,
             allow_reentry=True,
@@ -784,7 +1072,7 @@ def main():
     app.add_handler(CommandHandler("setposts", cmd_setposts))
     app.add_handler(CommandHandler("setresults", cmd_setresults))
     app.add_handler(CommandHandler("setuser", cmd_setuser))
-    app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|list|settings|admins|del:\d+|pub:\d+)$"))
+    app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|list|settings|admins|teams|del:\d+|pub:\d+)$"))
     app.add_error_handler(on_error)
 
     app.job_queue.run_repeating(tick, interval=15, first=5)
