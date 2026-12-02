@@ -13,7 +13,7 @@
   POSTS_CHAT_ID    (необязательно) id группы для приглашений
   RESULTS_CHAT_ID  (необязательно) id группы для результатов
   GIST_ID, GIST_TOKEN  (необязательно) облачная копия данных
-  REPORT_USER      (необязательно) куда отписываться, по умолчанию @seria_a_sls
+  REPORT_USER      (необязательно) куда отписываться, по умолчанию @SeriAAAA_bot
   PORT             порт для Render (подставляется сам)
 """
 import copy
@@ -49,7 +49,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
 TZ_NAME = os.getenv("TIMEZONE", "Europe/Moscow")
 TZ = ZoneInfo(TZ_NAME)
-REPORT_DEFAULT = os.getenv("REPORT_USER", "@seria_a_sls")  # куда отписываться
+REPORT_DEFAULT = os.getenv("REPORT_USER", "@SeriAAAA_bot")  # куда отписываться
 GIST_ID = os.getenv("GIST_ID", "")
 GIST_TOKEN = os.getenv("GIST_TOKEN", "")
 DATA_FILE = "data.json"
@@ -165,12 +165,19 @@ def is_admin(uid: int) -> bool:
     return is_owner(uid) or uid in db["admins"]
 
 
+def _env_chat(name: str):
+    v = (os.getenv(name) or "").strip()
+    if not v:
+        return None
+    return v if v.startswith("@") else int(v)  # можно @username канала или числовой ID
+
+
 def posts_chat():
-    return db.get("posts_chat") or (int(os.getenv("POSTS_CHAT_ID")) if os.getenv("POSTS_CHAT_ID") else None)
+    return db.get("posts_chat") or _env_chat("POSTS_CHAT_ID")
 
 
 def results_chat():
-    return db.get("results_chat") or (int(os.getenv("RESULTS_CHAT_ID")) if os.getenv("RESULTS_CHAT_ID") else None)
+    return db.get("results_chat") or _env_chat("RESULTS_CHAT_ID")
 
 
 def parse_when(text: str):
@@ -355,7 +362,7 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"<code>/setposts@{ctx.bot.username}</code> — сюда пойдут приглашения.\n"
             f"• В группе результатов отправьте <code>/setresults@{ctx.bot.username}</code>.\n"
             "• <code>/setuser @username</code> — какой юз писать в приглашении "
-            "(<code>/setuser -</code> вернуть @seria_a_sls)."
+            "(<code>/setuser -</code> вернуть @SeriAAAA_bot)."
         )
         await show(update, text, BACK_KB)
 
@@ -431,7 +438,14 @@ async def cmd_admins(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def _set_chat(update: Update, key: str, label: str):
-    if not is_admin(update.effective_user.id):
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        hint = ""
+        if uid == 1087968824:
+            hint = "\nВы пишете как анонимный админ группы — отключите «Остаться анонимным» и повторите."
+        await update.message.reply_text(
+            f"⛔ Нет прав. Ваш ID: {uid}. Он должен совпадать с OWNER_ID на Render (или вы должны быть добавлены админом).{hint}"
+        )
         return
     if update.effective_chat.type == "private":
         await update.message.reply_text("Эту команду нужно отправить в самой группе (бот должен в ней состоять).")
