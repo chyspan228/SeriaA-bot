@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton as Btn
-from telegram import InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram import InlineKeyboardMarkup, InputMediaPhoto, ReplyParameters, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -57,6 +57,7 @@ DEFAULT_DB = {
     "report_user": None,
     "teams": [],
     "slot_count": 8,
+    "banned": [],
 }
 db = copy.deepcopy(DEFAULT_DB)
 _lock = threading.Lock()
@@ -140,6 +141,18 @@ def fit_slots():
     t = [x or "" for x in db.get("teams", [])]
     db["slot_count"] = n
     db["teams"] = (t + [""] * n)[:n]
+
+
+def is_banned(uid: int) -> bool:
+    return uid in db.get("banned", [])
+
+
+def user_label(uid: int) -> str:
+    u = db["users"].get(str(uid), {})
+    s = esc(u.get("name") or uid)
+    if u.get("username"):
+        s += f" (@{esc(u['username'])})"
+    return s
 
 
 def filled_teams() -> list:
@@ -273,6 +286,7 @@ def main_menu(uid: int) -> InlineKeyboardMarkup:
             [Btn("➕ Создать матч", callback_data="new")],
             [Btn("📋 Матчи", callback_data="list")],
             [Btn("🏷 Команды", callback_data="teams")],
+            [Btn("🚫 Блокировки", callback_data="bans")],
             [Btn("⚙️ Настройки", callback_data="settings")],
         ]
     if is_owner(uid):
@@ -369,6 +383,26 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not is_admin(uid):
             return
         await show_teams(update)
+
+    elif d == "bans" or d.startswith("lunban:"):
+        if not is_admin(uid):
+            return
+        if d.startswith("lunban:"):
+            bid = int(d[7:])
+            if bid in db["banned"]:
+                db["banned"].remove(bid)
+                save()
+        if db["banned"]:
+            text = "🚫 <b>Блокировки</b>\n\n" + "\n".join(
+                f"• {user_label(b)} — <code>{b}</code>" for b in db["banned"]
+            )
+            rows = [[Btn(f"✅ Разблокировать {(db['users'].get(str(b), {}).get('name') or b)}"[:60], callback_data=f"lunban:{b}")] for b in db["banned"]]
+        else:
+            text = "🚫 <b>Блокировки</b>\n\nЗаблокированных нет."
+            rows = []
+        text += "\n\nБлокировать можно кнопкой под результатами в группе или командой /ban."
+        rows.append([Btn("⬅️ Меню", callback_data="menu")])
+        await show(update, text, InlineKeyboardMarkup(rows))
 
     elif d == "settings":
         if not is_admin(uid):
@@ -674,6 +708,82 @@ async def cmd_setuser(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Теперь в приглашении: {db['report_user'] or REPORT_DEFAULT}")
 
 
+async def cmd_ban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    uid = target_from(update, ctx)
+    if not uid:
+        await update.message.reply_text(
+            "Укажите ID или @username (человек должен был нажимать /start в боте), либо ответьте командой на его сообщение."
+        )
+        return
+    if is_admin(uid):
+        await update.message.reply_text("Нельзя заблокировать админа.")
+        return
+    if uid not in db["banned"]:
+        db["banned"].append(uid)
+    save()
+    await update.message.reply_text(f"🚫 Заблокирован: {user_label(uid)}", parse_mode=HTML)
+
+
+async def cmd_unban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    uid = target_from(update, ctx)
+    if not uid or uid not in db["banned"]:
+        await update.message.reply_text("Такого пользователя нет в блокировках.")
+        return
+    db["banned"].remove(uid)
+    save()
+    await update.message.reply_text(f"✅ Разблокирован: {user_label(uid)}", parse_mode=HTML)
+
+
+async def cmd_banned(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if not db["banned"]:
+        await update.message.reply_text("Заблокированных нет.")
+        return
+    await update.message.reply_text(
+        "🚫 <b>Заблокированы:</b>\n" + "\n".join(f"• {user_label(b)} — <code>{b}</code>" for b in db["banned"]),
+        parse_mode=HTML,
+    )
+
+
+async def on_ban_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer("Только для админов", show_alert=True)
+        return
+    action, uid_s = q.data.split(":")
+    uid = int(uid_s)
+    if action == "ban":
+        if is_admin(uid):
+            await q.answer("Нельзя заблокировать админа", show_alert=True)
+            return
+        if uid not in db["banned"]:
+            db["banned"].append(uid)
+            save()
+        await q.answer("Заблокирован")
+        text = f"🚫 {user_label(uid)} заблокирован: отправка результатов закрыта."
+        kb = InlineKeyboardMarkup([[Btn("✅ Разблокировать", callback_data=f"unban:{uid}")]])
+        try:
+            await ctx.bot.send_message(uid, "🚫 Вы заблокированы админом и больше не можете отправлять результаты.")
+        except Exception:
+            pass
+    else:
+        if uid in db["banned"]:
+            db["banned"].remove(uid)
+            save()
+        await q.answer("Разблокирован")
+        text = f"✅ {user_label(uid)} разблокирован."
+        kb = InlineKeyboardMarkup([[Btn("🚫 Заблокировать снова", callback_data=f"ban:{uid}")]])
+    try:
+        await q.edit_message_text(text, reply_markup=kb, parse_mode=HTML)
+    except BadRequest:
+        pass
+
+
 # ───────────────────────── создание матча ─────────────────────────
 
 TEAM, KEY, WHEN, LEAD = range(4)
@@ -897,6 +1007,9 @@ R_PHOTOS, R_CAPTION = range(10, 12)
 
 async def res_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    if is_banned(q.from_user.id):
+        await q.answer("Вы заблокированы и не можете отправлять результаты.", show_alert=True)
+        return ConversationHandler.END
     if not results_chat():
         await q.answer("Группа для результатов ещё не настроена. Сообщите админу.", show_alert=True)
         return ConversationHandler.END
@@ -938,6 +1051,10 @@ async def res_caption(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def res_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
+    if is_banned(u.id):
+        ctx.user_data.clear()
+        await send_new(update, ctx, "🚫 Вы заблокированы и не можете отправлять результаты.")
+        return ConversationHandler.END
     shots = ctx.user_data.get("shots", [])
     caption = (ctx.user_data.get("caption") or "")[:800]
     who = f'<a href="tg://user?id={u.id}">{esc(u.full_name)}</a>'
@@ -945,10 +1062,20 @@ async def res_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         who += f" (@{esc(u.username)})"
     cap = f"{esc(caption)}\n\n👤 {who}"
     try:
-        await ctx.bot.send_media_group(
+        msgs = await ctx.bot.send_media_group(
             results_chat(),
             [InputMediaPhoto(shots[0], caption=cap, parse_mode=HTML), InputMediaPhoto(shots[1])],
         )
+        try:
+            await ctx.bot.send_message(
+                results_chat(),
+                f"👆 Скриншоты от {who}\nЕсли прислали не то, что нужно, админ может заблокировать отправителя.",
+                parse_mode=HTML,
+                reply_parameters=ReplyParameters(message_id=msgs[0].message_id),
+                reply_markup=InlineKeyboardMarkup([[Btn("🚫 Заблокировать", callback_data=f"ban:{u.id}")]]),
+            )
+        except Exception:
+            log.exception("Не удалось отправить кнопку блокировки")
         await send_new(update, ctx, "✅ Результаты отправлены.", main_menu(u.id))
     except Exception:
         log.exception("Не удалось отправить результаты")
@@ -1072,7 +1199,11 @@ def main():
     app.add_handler(CommandHandler("setposts", cmd_setposts))
     app.add_handler(CommandHandler("setresults", cmd_setresults))
     app.add_handler(CommandHandler("setuser", cmd_setuser))
-    app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|list|settings|admins|teams|del:\d+|pub:\d+)$"))
+    app.add_handler(CommandHandler("ban", cmd_ban))
+    app.add_handler(CommandHandler("unban", cmd_unban))
+    app.add_handler(CommandHandler("banned", cmd_banned))
+    app.add_handler(CallbackQueryHandler(on_ban_cb, pattern=r"^(ban|unban):\d+$"))
+    app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|list|settings|admins|teams|bans|lunban:\d+|del:\d+|pub:\d+)$"))
     app.add_error_handler(on_error)
 
     app.job_queue.run_repeating(tick, interval=15, first=5)
