@@ -59,6 +59,7 @@ DEFAULT_DB = {
     "slot_count": 8,
     "banned": [],
     "rosters": {},  # название команды (lower) -> [telegram id игроков]
+    "signers": {},  # telegram id (строкой) -> [клубы, за которые человек даёт отписи]
 }
 db = copy.deepcopy(DEFAULT_DB)
 _lock = threading.Lock()
@@ -244,16 +245,25 @@ def invite_text(m: dict, bot_username: str) -> str:
     )
 
 
-def invite_kb(bot_username: str, mid: int):
-    return InlineKeyboardMarkup(
-        [[Btn("✍️ Отписаться", url=f"https://t.me/{bot_username}?start=sign_{mid}")]]
-    )
-
-
 def user_clubs(uid: int) -> set:
     """Клубы (в нижнем регистре), в составе которых числится игрок.
     ЕДИНСТВЕННОЕ место, которое нужно заменить, если состав берётся из @TransferMarketSLSBot."""
     return {t for t, ids in db.get("rosters", {}).items() if uid in ids}
+
+
+def signer_clubs(uid: int) -> set:
+    """Клубы (в нижнем регистре), за которые этому человеку разрешено отписываться."""
+    return {c.lower() for c in db.get("signers", {}).get(str(uid), [])}
+
+
+def is_signer(uid: int) -> bool:
+    return bool(db.get("signers", {}).get(str(uid)))
+
+
+def find_team(name: str):
+    """Каноническое название команды из списка слотов (без учёта регистра) или None."""
+    name = name.strip().lower()
+    return next((t for t in filled_teams() if t.lower() == name), None)
 
 
 def match_line(m: dict) -> str:
@@ -294,9 +304,13 @@ def resolve_user(arg: str):
 
 
 def main_menu(uid: int) -> InlineKeyboardMarkup:
-    rows = [[Btn("📸 Отправить результаты", callback_data="res")]]
+    rows = []
+    if is_signer(uid):
+        rows.append([Btn("✍️ Отписаться", callback_data="signmenu")])
+    rows.append([Btn("📸 Отправить результаты", callback_data="res")])
     if is_admin(uid):
         rows += [
+            [Btn("✍️ Отписчики", callback_data="signers")],
             [Btn("➕ Создать матч", callback_data="new")],
             [Btn("📋 Матчи", callback_data="list")],
             [Btn("🏷 Команды", callback_data="teams")],
@@ -444,6 +458,11 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not is_owner(uid):
             return
         await show(update, admins_text(), BACK_KB)
+
+    elif d == "signers":
+        if not is_admin(uid):
+            return
+        await show(update, signers_text(), BACK_KB)
 
 
 TA_NAME, SC_NUM, SL_NAME = 20, 21, 22
@@ -828,6 +847,104 @@ async def cmd_roster(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"👥 <b>{esc(team)}</b>\n\n{body}", parse_mode=HTML)
 
 
+def signers_text() -> str:
+    lines = []
+    for sid, clubs in db.get("signers", {}).items():
+        if clubs:
+            lines.append(f"• {user_label(int(sid))} — <code>{sid}</code> — {esc(', '.join(clubs))}")
+    body = "\n".join(lines) if lines else "Пока нет."
+    return (
+        "✍️ <b>Отписчики</b> (только они видят кнопку «Отписаться»)\n\n" + body + "\n\n"
+        "<code>/addsigner @username Название клуба</code> — назначить (можно по ID "
+        "или ответом на сообщение человека: <code>/addsigner Название клуба</code>)\n"
+        "Чтобы дать человеку ещё один клуб, повторите команду с другим клубом.\n"
+        "<code>/delsigner @username Название клуба</code> — убрать один клуб\n"
+        "<code>/delsigner @username</code> — убрать совсем\n"
+        "<code>/signers</code> — список."
+    )
+
+
+def _parse_signer_args(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/cmd <id|@user> [клуб]  или ответом на сообщение: /cmd [клуб]"""
+    msg = update.message
+    args = list(ctx.args)
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        u = msg.reply_to_message.from_user
+        db["users"][str(u.id)] = {"name": u.full_name, "username": u.username}
+        return u.id, " ".join(args).strip()
+    if not args:
+        return None, ""
+    return resolve_user(args[0]), " ".join(args[1:]).strip()
+
+
+async def cmd_addsigner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    uid, club = _parse_signer_args(update, ctx)
+    if not uid or not club:
+        await update.message.reply_text(
+            "Формат: /addsigner @username Барселона\n"
+            "или /addsigner 123456789 Барселона\n"
+            "или ответом на сообщение человека: /addsigner Барселона\n"
+            "(по @username находит тех, кто уже нажимал /start в боте)"
+        )
+        return
+    team = find_team(club)
+    if not team:
+        names = ", ".join(filled_teams()) or "список команд пуст"
+        await update.message.reply_text(
+            f"Клуба «{club}» нет в списке команд. Доступные: {names}"
+        )
+        return
+    clubs = db["signers"].setdefault(str(uid), [])
+    if team.lower() not in {c.lower() for c in clubs}:
+        clubs.append(team)
+    save()
+    await update.message.reply_text(
+        f"✅ {user_label(uid)} теперь отписывается за «{esc(team)}»\n"
+        f"Все его клубы: {esc(', '.join(clubs))}",
+        parse_mode=HTML,
+    )
+    try:
+        await ctx.bot.send_message(
+            uid,
+            f"✍️ Вам дали право отписываться за «{esc(team)}». Нажмите /start — в меню появится кнопка «Отписаться».",
+            parse_mode=HTML,
+        )
+    except Exception:
+        pass
+
+
+async def cmd_delsigner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    uid, club = _parse_signer_args(update, ctx)
+    clubs = db["signers"].get(str(uid), []) if uid else []
+    if not uid or not clubs:
+        await update.message.reply_text("Такого отписчика нет. Формат: /delsigner @username [клуб]")
+        return
+    if club:
+        keep = [c for c in clubs if c.lower() != club.lower()]
+        if len(keep) == len(clubs):
+            await update.message.reply_text(f"У этого человека нет клуба «{club}».")
+            return
+    else:
+        keep = []
+    if keep:
+        db["signers"][str(uid)] = keep
+    else:
+        db["signers"].pop(str(uid), None)
+    save()
+    left = f"Осталось: {esc(', '.join(keep))}" if keep else "Права отписываться больше нет."
+    await update.message.reply_text(f"✅ {user_label(uid)}. {left}", parse_mode=HTML)
+
+
+async def cmd_signers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    await update.message.reply_text(signers_text(), parse_mode=HTML)
+
+
 async def on_ban_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(q.from_user.id):
@@ -1044,7 +1161,6 @@ async def post_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
         chat,
         invite_text(m, ctx.bot.username),
         parse_mode=HTML,
-        reply_markup=invite_kb(ctx.bot.username, m["id"]),
     )
     m["chat"] = sent.chat_id
     m["msg_id"] = sent.message_id
@@ -1055,46 +1171,109 @@ async def refresh_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
     """Перерисовывает пост приглашения: ❌ -> ✅ у отписавшихся команд."""
     if not m.get("msg_id"):
         return
-    all_done = len(m.get("signed", [])) >= len(m_teams(m))
     try:
         await ctx.bot.edit_message_text(
             chat_id=m["chat"],
             message_id=m["msg_id"],
             text=invite_text(m, ctx.bot.username),
             parse_mode=HTML,
-            reply_markup=None if all_done else invite_kb(ctx.bot.username, m["id"]),
+            reply_markup=None,
         )
     except BadRequest as e:
         if "not modified" not in str(e).lower():
             log.exception("Не удалось обновить приглашение #%s", m["id"])
 
 
-async def handle_sign(update: Update, ctx: ContextTypes.DEFAULT_TYPE, mid: int):
-    uid = update.effective_user.id
-    msg = update.effective_message
+async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int) -> str:
+    """Отписывает команды игрока в матче #mid. Возвращает текст ответа (HTML)."""
     if is_banned(uid):
-        await msg.reply_text("🚫 Вы заблокированы.")
-        return
+        return "🚫 Вы заблокированы."
     m = next((x for x in db["matches"] if x["id"] == mid), None)
     if not m or not m.get("msg_id"):
-        await msg.reply_text("Это приглашение уже неактуально.")
-        return
+        return "Это приглашение уже неактуально."
+    if not is_signer(uid):
+        return "У вас нет права отписываться."
     teams = m_teams(m)
-    clubs = user_clubs(uid)
+    clubs = signer_clubs(uid)
     mine = [i for i, t in enumerate(teams, 1) if t.lower() in clubs]
     if not mine:
-        await msg.reply_text("Вы не являетесь игроком клуба.")
-        return
+        return "Ваш клуб не участвует в этом матче."
     signed = m.setdefault("signed", [])
     new = [i for i in mine if i not in signed]
     if not new:
-        await msg.reply_text("Ваша команда уже отписалась ✅")
-        return
+        return "Ваша команда уже отписалась ✅"
     signed.extend(new)
     save()
     await refresh_invite(ctx, m)
     names = ", ".join(f"«{esc(teams[i - 1])}»" for i in new)
-    await msg.reply_text(f"✅ Команда {names} отписалась.", parse_mode=HTML)
+    return f"✅ Команда {names} отписалась."
+
+
+async def handle_sign(update: Update, ctx: ContextTypes.DEFAULT_TYPE, mid: int):
+    """Старые ссылки вида /start sign_<id> (из ранее опубликованных постов) продолжают работать."""
+    text = await do_sign(update.effective_user.id, ctx, mid)
+    await update.effective_message.reply_text(text, parse_mode=HTML)
+
+
+def open_invites(uid: int) -> list:
+    """Опубликованные приглашения, где играет клуб отписчика: [(матч, [номера его команд])]."""
+    clubs = signer_clubs(uid)
+    res = []
+    for m in sorted(db["matches"], key=lambda x: x["start"]):
+        if m.get("posted") is not True or not m.get("msg_id"):
+            continue
+        mine = [i for i, t in enumerate(m_teams(m), 1) if t.lower() in clubs]
+        if mine:
+            res.append((m, mine))
+    return res
+
+
+async def show_sign_menu(update: Update, uid: int, note: str = ""):
+    head = (note + "\n\n") if note else ""
+    if is_banned(uid):
+        await show(update, "🚫 Вы заблокированы.", BACK_KB)
+        return
+    if not is_signer(uid):
+        await show(update, "У вас нет права отписываться.", BACK_KB)
+        return
+    items = open_invites(uid)
+    if not items:
+        await show(
+            update,
+            head + "Сейчас нет приглашений, на которые нужно отписаться.",
+            BACK_KB,
+        )
+        return
+    lines, rows = [], []
+    for m, mine in items:
+        teams = m_teams(m)
+        title = " 🆚 ".join(esc(t) for t in teams)
+        pending = [i for i in mine if i not in m.get("signed", [])]
+        if pending:
+            lines.append(f"{title} — ⏳ ждёт отписи")
+            rows.append(
+                [Btn("✍️ " + " vs ".join(teams), callback_data=f"dosign:{m['id']}")]
+            )
+        else:
+            lines.append(f"{title} — ✅ вы отписались")
+    rows.append([Btn("⬅️ Меню", callback_data="menu")])
+    text = head + "✍️ <b>Отписаться</b>\n\n" + "\n".join(lines)
+    if any("⏳" in x for x in lines):
+        text += "\n\nНажмите на матч, чтобы отписаться."
+    await show(update, text, InlineKeyboardMarkup(rows))
+
+
+async def on_sign_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    touch(update)
+    uid = q.from_user.id
+    if q.data == "signmenu":
+        await show_sign_menu(update, uid)
+    else:
+        mid = int(q.data.split(":", 1)[1])
+        note = await do_sign(uid, ctx, mid)
+        await show_sign_menu(update, uid, note)
 
 
 async def tick(ctx: ContextTypes.DEFAULT_TYPE):
@@ -1337,8 +1516,12 @@ def main():
     app.add_handler(CommandHandler("addplayer", cmd_addplayer))
     app.add_handler(CommandHandler("delplayer", cmd_delplayer))
     app.add_handler(CommandHandler("roster", cmd_roster))
+    app.add_handler(CommandHandler("addsigner", cmd_addsigner))
+    app.add_handler(CommandHandler("delsigner", cmd_delsigner))
+    app.add_handler(CommandHandler("signers", cmd_signers))
+    app.add_handler(CallbackQueryHandler(on_sign_cb, pattern=r"^(signmenu|dosign:\d+)$"))
     app.add_handler(CallbackQueryHandler(on_ban_cb, pattern=r"^(ban|unban):\d+$"))
-    app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|list|settings|admins|teams|bans|lunban:\d+|del:\d+|pub:\d+)$"))
+    app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|list|settings|admins|signers|teams|bans|lunban:\d+|del:\d+|pub:\d+)$"))
     app.add_error_handler(on_error)
 
     app.job_queue.run_repeating(tick, interval=15, first=5)
