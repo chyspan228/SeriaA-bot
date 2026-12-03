@@ -395,9 +395,8 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         return
     touch(update)
-    mt = re.fullmatch(r"sign_(\d+)(?:_(\d+))?", ctx.args[0]) if ctx.args else None
-    if mt:
-        await handle_sign(update, ctx, int(mt[1]), int(mt[2]) if mt[2] else None)
+    if ctx.args and ctx.args[0].startswith("sign_") and ctx.args[0][5:].isdigit():
+        await handle_sign(update, ctx, int(ctx.args[0][5:]))
         return
     uid = update.effective_user.id
     role = "👑 владелец" if is_owner(uid) else ("🛠 админ" if is_admin(uid) else "игрок")
@@ -415,7 +414,7 @@ def help_text(uid: int) -> str:
         "Когда в группе появится сообщение «Приглашение на отписи», нажмите под ним «✍️ Отписаться» "
         "(или кнопку «✍️ Отписаться» в меню бота). Выберите свою команду. "
         "За каждую команду отписывается только один человек, после одобрения отписи админом у команды появится ✅.\n"
-        "⚠️ Успейте в отведённое время (отсчёт идёт с момента публикации приглашения): если команда не отпишется, бот сам напишет в канал "
+        "⚠️ Успейте в отведённое время: если команда не отпишется, бот сам напишет в канал "
         "техническое поражение 0:3 (если не отписались обе команды — 3:3).\n\n"
         "<b>2. Проверка отписи</b>\n"
         "Админы проверяют каждую отпись. Если отпись отклонят, бот пришлёт причину, "
@@ -1240,24 +1239,11 @@ async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ───────────────────────── публикация приглашений ─────────────────────────
 
 
-def sign_expired(m: dict) -> bool:
-    """Время на отпись (с момента публикации приглашения) вышло."""
-    if m.get("closed") or m.get("expired"):
-        return True
-    if not m.get("posted_at"):
-        return False
-    return now_utc() >= from_iso(m["posted_at"]) + timedelta(minutes=int(m.get("wait", 15)))
-
-
 def invite_kb(m: dict, bot_username: str):
-    if m.get("closed") or m.get("expired"):
+    if m.get("closed"):
         return None
-    # по кнопке на каждую команду матча
     return InlineKeyboardMarkup(
-        [
-            [Btn(f"✍️ Отписаться за {t}"[:60], url=f"https://t.me/{bot_username}?start=sign_{m['id']}_{i}")]
-            for i, t in enumerate(m_teams(m), 1)
-        ]
+        [[Btn("✍️ Отписаться", url=f"https://t.me/{bot_username}?start=sign_{m['id']}")]]
     )
 
 
@@ -1277,7 +1263,6 @@ async def post_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
     m["signed"] = []
     m["confirmed"] = []
     m["signers"] = {}
-    m.pop("expired", None)
     m["posted_at"] = to_iso(now_utc())
     for k in ("vip", "vip_draft", "host_uid", "guest_uid", "vip_sent", "vip_ok", "rev", "swapped", "hand_pending", "hand_tries"):
         m.pop(k, None)
@@ -1373,7 +1358,7 @@ async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int):
     m = find_match(mid)
     if not m or not m.get("msg_id"):
         return "Это приглашение уже неактуально.", False
-    if sign_expired(m):
+    if m.get("closed"):
         return "Время на отпись вышло.", False
     teams = m_teams(m)
     if not 1 <= idx <= len(teams):
@@ -1407,7 +1392,7 @@ async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int):
         await deliver_vip(ctx, m)
     note = f"✅ Команда «{esc(teams[idx - 1])}» отписалась."
     if posted:
-        note += "\n⏳ Отпись отправлена админам на проверку, ✅ в приглашении появится после одобрения."
+        note += "\n⏳ Отпись отправлена админам на проверку."
         if need_vip:
             # VIP-код запросим только после того, как админ примет отпись
             db["await_vip"].pop(str(uid), None)
@@ -1417,20 +1402,9 @@ async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int):
     return note, need_vip
 
 
-async def handle_sign(update: Update, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int = None):
-    """Ссылка из приглашения: /start sign_<id>_<команда> — отписывает за выбранную команду;
-    /start sign_<id> (старые посты) — открывает меню отписи."""
-    uid = update.effective_user.id
-    if not idx:
-        await show_sign_menu(update, uid)
-        return
-    note, need_vip = await do_sign(uid, ctx, mid, idx)
-    m = find_match(mid)
-    if need_vip and m:
-        text, kb = vip_prompt(m, uid, note)
-        await show(update, text, kb)
-    else:
-        await show_sign_menu(update, uid, note)
+async def handle_sign(update: Update, ctx: ContextTypes.DEFAULT_TYPE, mid: int):
+    """Ссылка из приглашения: /start sign_<id> — открывает меню отписи."""
+    await show_sign_menu(update, update.effective_user.id)
 
 
 def open_invites() -> list:
@@ -1438,7 +1412,7 @@ def open_invites() -> list:
     return [
         m
         for m in sorted(db["matches"], key=lambda x: x["start"])
-        if m.get("posted") is True and m.get("msg_id") and not sign_expired(m)
+        if m.get("posted") is True and m.get("msg_id") and not m.get("closed")
     ]
 
 
@@ -1455,11 +1429,7 @@ async def show_sign_menu(update: Update, uid: int, note: str = ""):
     for m in items:
         teams = m_teams(m)
         signed = m.get("signed", [])
-        conf = confirmed_list(m)
-        status = "  ".join(
-            f"{esc(t)} {'✅' if i in conf else ('🕓 на проверке' if i in signed else '⏳')}"
-            for i, t in enumerate(teams, 1)
-        )
+        status = "  ".join(f"{esc(t)} {'✅' if i in signed else '⏳'}" for i, t in enumerate(teams, 1))
         lines.append(f"<b>{match_title(m)}</b>\n{status}")
         if team_of(m, uid):
             lines[-1] += "\n(вы уже отписались в этом матче)"
@@ -1873,22 +1843,11 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def check_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime) -> bool:
-    """Время вышло (отсчёт от публикации приглашения): закрывает отпись и пишет авто-счёт за неотпись.
-    Если отпись уже сдана, но админ ещё не проверил её - ждём решения админа, потом считаем итог."""
+    """Если время на отпись вышло — закрывает отпись и пишет в канал автоматический счёт."""
     if m.get("closed") or not m.get("posted_at") or not m.get("msg_id"):
         return False
     if now < from_iso(m["posted_at"]) + timedelta(minutes=int(m.get("wait", 15))):
         return False
-    changed = False
-    if not m.get("expired"):
-        m["expired"] = True  # новые отписи больше не принимаются, кнопка исчезает
-        changed = True
-        await refresh_invite(ctx, m)
-    pending = any(
-        m.get("rev", {}).get(f"s{i}", {}).get("st") == "pending" for i in m.get("signed", [])
-    )
-    if pending:
-        return changed  # дождёмся проверки админом (если отклонят - будет тех. поражение)
     m["closed"] = True
     teams = m_teams(m)
     signed = m.get("signed", [])
