@@ -42,7 +42,11 @@ TZ = ZoneInfo(TZ_NAME)
 REPORT_DEFAULT = os.getenv("REPORT_USER", "@SeriAAAA_bot")  # куда отписываться
 GIST_ID = os.getenv("GIST_ID", "")
 GIST_TOKEN = os.getenv("GIST_TOKEN", "")
-DATA_FILE = "data.json"
+# Файл данных (слоты команд, матчи, отписчики) хранится рядом с bot.py и не зависит от папки,
+# из которой запущен бот. Если data.json уже лежит в текущей папке запуска — берётся он.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_CANDIDATES = [os.path.join(_HERE, "data.json"), os.path.abspath("data.json")]
+DATA_FILE = next((c for c in _CANDIDATES if os.path.exists(c)), _CANDIDATES[0])
 HTML = ParseMode.HTML
 
 # ───────────────────────── хранилище ─────────────────────────
