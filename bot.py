@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton as Btn
 from telegram import InlineKeyboardMarkup, InputMediaPhoto, ReplyParameters, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, ChatMigrated
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -445,6 +445,17 @@ def help_text(uid: int) -> str:
     return text
 
 
+async def cmd_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Показывает ID чата - для переменных POSTS_CHAT_ID и т.п. Работает в любом чате."""
+    chat = update.effective_chat
+    title = esc(chat.title or chat.full_name or "")
+    await update.effective_message.reply_text(
+        f"ID этого чата: <code>{chat.id}</code>\nТип: {esc(chat.type)}" + (f"\nНазвание: {title}" if title else "")
+        + f"\nВаш ID: <code>{update.effective_user.id}</code>",
+        parse_mode=HTML,
+    )
+
+
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         return
@@ -479,8 +490,19 @@ async def check_chats(bot) -> str:
                 lines.append(f"❌ {label}: в «{title}» боту запрещено писать")
             else:
                 lines.append(f"✅ {label}: «{title}» ({esc(chat.type)}, <code>{esc(chat.id)}</code>)")
+        except ChatMigrated as e:
+            lines.append(
+                f"❌ {label}: группа стала супергруппой, ID изменился. Новый ID: <code>{esc(e.new_chat_id)}</code> — "
+                "впишите его в переменную."
+            )
         except Exception as e:
-            lines.append(f"❌ {label}: <code>{esc(cid)}</code> — {esc(type(e).__name__)}: {esc(e)}")
+            hint = ""
+            if "not found" in str(e).lower():
+                hint = (
+                    "\n    Бот не видит этот чат: добавьте его в группу (или проверьте, что в Render указан токен именно этого бота) "
+                    "и отправьте в группе /id@" + str(me.username)
+                )
+            lines.append(f"❌ {label}: <code>{esc(cid)}</code> — {esc(type(e).__name__)}: {esc(e)}{hint}")
     return "\n".join(lines)
 
 
@@ -2244,6 +2266,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_res_retry, pattern=r"^resretry$"))
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("chats", cmd_chats))
     app.add_handler(CommandHandler("addadmin", cmd_addadmin))
     app.add_handler(CommandHandler("deladmin", cmd_deladmin))
