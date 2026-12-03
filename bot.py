@@ -1104,7 +1104,7 @@ async def post_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
     m["signed"] = []
     m["signers"] = {}
     m["posted_at"] = to_iso(now_utc())
-    for k in ("vip", "host_uid", "guest_uid", "vip_sent", "swapped", "hand_pending", "hand_tries"):
+    for k in ("vip", "vip_draft", "host_uid", "guest_uid", "vip_sent", "swapped", "hand_pending", "hand_tries"):
         m.pop(k, None)
 
 
@@ -1179,7 +1179,7 @@ async def deliver_vip(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
         m["vip_sent"] = True
         save()
         if host:
-            await ctx.bot.send_message(host, "✅ VIP-код отправлен сопернику.")
+            await ctx.bot.send_message(host, "✅ VIP-код отправлен сопернику.", reply_markup=BACK_KB)
     except Exception:
         log.exception("Не удалось отправить VIP-код по матчу #%s", m["id"])
         if host:
@@ -1305,15 +1305,15 @@ async def on_vip_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     code = (update.message.text or "").strip()[:300]
     if not code:
         return
-    m["vip"] = code
-    db["await_vip"].pop(str(uid), None)
+    m["vip_draft"] = code
     save()
-    if m.get("guest_uid"):
-        await deliver_vip(ctx, m)
-    else:
-        await update.message.reply_text(
-            "✅ Код принят. Соперник ещё не отписался — отправлю ему код сразу после отписи."
-        )
+    await update.message.reply_text(
+        f"Ваш VIP-код:\n\n<code>{esc(code)}</code>\n\nОтправить его сопернику?",
+        parse_mode=HTML,
+        reply_markup=InlineKeyboardMarkup(
+            [[Btn("✅ Отправить", callback_data=f"vc:{m['id']}"), Btn("✏️ Изменить", callback_data=f"ve:{m['id']}")]]
+        ),
+    )
 
 
 async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1328,7 +1328,36 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     host, guest = m.get("host_uid"), m.get("guest_uid")
     teams = m_teams(m)
 
-    if action == "hh":
+    if action in ("vc", "ve"):
+        if uid != host or m.get("vip"):
+            await q.answer("Сейчас это недоступно.", show_alert=True)
+            return
+        if action == "ve":
+            m.pop("vip_draft", None)
+            db["await_vip"][str(uid)] = m["id"]
+            save()
+            await q.answer()
+            await show(update, "Отправьте новый VIP-код сообщением.", None)
+            return
+        code = m.pop("vip_draft", None)
+        if not code:
+            await q.answer("Сначала отправьте VIP-код сообщением.", show_alert=True)
+            return
+        m["vip"] = code
+        db["await_vip"].pop(str(uid), None)
+        save()
+        await q.answer()
+        if guest:
+            await show(update, "⏳ Отправляю код сопернику…", None)
+            await deliver_vip(ctx, m)
+        else:
+            await show(
+                update,
+                "✅ Код подтверждён. Соперник ещё не отписался — отправлю ему код сразу после отписи.",
+                BACK_KB,
+            )
+
+    elif action == "hh":
         if uid != host or m.get("swapped") or m.get("vip"):
             await q.answer("Сейчас это недоступно.", show_alert=True)
             return
@@ -1360,6 +1389,7 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         m["hand_tries"] = m.get("hand_tries", 0) + 1
         m["hand_pending"] = True
+        m.pop("vip_draft", None)
         db["await_vip"].pop(str(uid), None)
         save()
         await q.answer()
@@ -1683,7 +1713,7 @@ def main():
     app.add_handler(CommandHandler("delplayer", cmd_delplayer))
     app.add_handler(CommandHandler("roster", cmd_roster))
     app.add_handler(CallbackQueryHandler(on_sign_cb, pattern=r"^(signmenu|dosign:\d+(:\d+)?)$"))
-    app.add_handler(CallbackQueryHandler(on_host_cb, pattern=r"^(hh|hy|hn):\d+$"))
+    app.add_handler(CallbackQueryHandler(on_host_cb, pattern=r"^(hh|hy|hn|vc|ve):\d+$"))
     app.add_handler(CallbackQueryHandler(on_ban_cb, pattern=r"^(ban|unban):\d+$"))
     app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|list|settings|admins|teams|bans|lunban:\d+|del:\d+|pub:\d+)$"))
     app.add_handler(MessageHandler(text_only, on_vip_text))
