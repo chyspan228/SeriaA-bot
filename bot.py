@@ -62,6 +62,7 @@ DEFAULT_DB = {
     "next_id": 1,
     "posts_chat": None,
     "results_chat": None,
+    "review_chat": None,  # группа, куда приходят карточки проверки (отпись / VIP-код)
     "report_user": None,
     "teams": [],
     "slot_count": 8,
@@ -211,6 +212,11 @@ def posts_chat():
 
 def results_chat():
     return db.get("results_chat") or _env_chat("RESULTS_CHAT_ID")
+
+
+def review_chat():
+    """Группа для карточек проверки; если не задана — группа результатов."""
+    return db.get("review_chat") or _env_chat("REVIEW_CHAT_ID") or results_chat()
 
 
 def parse_when(text: str):
@@ -717,6 +723,10 @@ async def cmd_setposts(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_setresults(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _set_chat(update, "results_chat", "для результатов матчей")
+
+
+async def cmd_setreview(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await _set_chat(update, "review_chat", "для проверки отписей и VIP-кодов")
 
 
 async def cmd_setuser(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1314,7 +1324,7 @@ def _who_link(uid: int) -> str:
 
 async def post_review(ctx, m: dict, kind: str, idx: int, uid: int, code: str = "") -> bool:
     """Отправляет в группу результатов карточку для админа: Принять / Отклонить / Бан."""
-    chat = results_chat()
+    chat = review_chat()
     if not chat:
         return False
     key = "v" if kind == "v" else f"s{idx}"
@@ -1573,7 +1583,7 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         m["vip_ok"] = True
         save()
         await q.answer()
-        if results_chat():
+        if review_chat():
             m["vip_ok"] = False
             if await post_review(ctx, m, "v", team_of(m, uid) or 1, uid, code):
                 await show(
@@ -1941,6 +1951,7 @@ def main():
     app.add_handler(CommandHandler("admins", cmd_admins))
     app.add_handler(CommandHandler("setposts", cmd_setposts))
     app.add_handler(CommandHandler("setresults", cmd_setresults))
+    app.add_handler(CommandHandler("setreview", cmd_setreview))
     app.add_handler(CommandHandler("setuser", cmd_setuser))
     app.add_handler(CommandHandler("ban", cmd_ban))
     app.add_handler(CommandHandler("unban", cmd_unban))
