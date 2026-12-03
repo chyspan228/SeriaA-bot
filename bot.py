@@ -1104,7 +1104,7 @@ async def post_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
     m["signed"] = []
     m["signers"] = {}
     m["posted_at"] = to_iso(now_utc())
-    for k in ("vip", "vip_draft", "host_uid", "guest_uid", "vip_sent", "swapped", "hand_pending", "hand_tries"):
+    for k in ("vip", "vip_draft", "host_uid", "guest_uid", "vip_sent", "vip_ok", "rev", "swapped", "hand_pending", "hand_tries"):
         m.pop(k, None)
 
 
@@ -1168,7 +1168,7 @@ def vip_prompt(m: dict, uid: int, note: str = ""):
 async def deliver_vip(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
     """Отправляет сохранённый VIP-код игроку, отписавшемуся за соперника хоста."""
     code, guest, host = m.get("vip"), m.get("guest_uid"), m.get("host_uid")
-    if not code or not guest or m.get("vip_sent"):
+    if not code or not guest or m.get("vip_sent") or not m.get("vip_ok", True):
         return
     try:
         await ctx.bot.send_message(
@@ -1222,6 +1222,7 @@ async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int):
             m["guest_uid"] = uid
     save()
     await refresh_invite(ctx, m)
+    await post_review(ctx, m, "s", idx, uid)
     if len(teams) == 2 and key in (1, 2) and idx != key:
         await deliver_vip(ctx, m)
     return f"✅ Команда «{esc(teams[idx - 1])}» отписалась.", need_vip
@@ -1291,9 +1292,215 @@ async def on_sign_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await show_sign_menu(update, uid, note)
 
 
+# ───────────────────── проверка админами (отпись и VIP-код) ─────────────────────
+
+
+def _who_link(uid: int) -> str:
+    u = db["users"].get(str(uid), {})
+    s = f'<a href="tg://user?id={uid}">{esc(u.get("name") or uid)}</a>'
+    if u.get("username"):
+        s += f" (@{esc(u['username'])})"
+    return s + f" — <code>{uid}</code>"
+
+
+async def post_review(ctx, m: dict, kind: str, idx: int, uid: int, code: str = "") -> bool:
+    """Отправляет в группу результатов карточку для админа: Принять / Отклонить / Бан."""
+    chat = results_chat()
+    if not chat:
+        return False
+    key = "v" if kind == "v" else f"s{idx}"
+    club = esc(m_teams(m)[idx - 1])
+    if kind == "s":
+        head = "✍️ <b>Отпись за клуб</b>"
+        body = f"Клуб: <b>{club}</b>\nМатч: {match_title(m)}\nИгрок: {_who_link(uid)}"
+    else:
+        head = "🔑 <b>VIP-код</b>"
+        body = (
+            f"Матч: {match_title(m)}\nХост (клуб): <b>{club}</b>\nИгрок: {_who_link(uid)}\n\n"
+            f"Код: <code>{esc(code)}</code>"
+        )
+    tail = f"{m['id']}:{idx}"
+    kb = InlineKeyboardMarkup(
+        [
+            [Btn("✅ Принять", callback_data=f"rv:a:{kind}:{tail}"), Btn("❌ Отклонить", callback_data=f"rv:r:{kind}:{tail}")],
+            [Btn("🚫 Бан", callback_data=f"rv:b:{kind}:{tail}")],
+        ]
+    )
+    m.setdefault("rev", {})[key] = {"st": "pending", "uid": uid}
+    save()
+    try:
+        await ctx.bot.send_message(chat, f"{head}\n\n{body}", parse_mode=HTML, reply_markup=kb)
+        return True
+    except Exception:
+        log.exception("Не удалось отправить карточку проверки по матчу #%s", m["id"])
+        m["rev"].pop(key, None)
+        save()
+        return False
+
+
+def revoke_sign(m: dict, idx: int, uid: int):
+    """Снимает отпись игрока за команду idx (клуб снова свободен)."""
+    if idx in m.get("signed", []):
+        m["signed"].remove(idx)
+    m.get("signers", {}).pop(str(idx), None)
+    if m.get("host_uid") == uid:
+        for k in ("host_uid", "vip", "vip_draft", "vip_ok", "vip_sent"):
+            m.pop(k, None)
+    if m.get("guest_uid") == uid:
+        m.pop("guest_uid", None)
+    for k in ("swapped", "hand_pending"):
+        m.pop(k, None)
+    db["await_vip"].pop(str(uid), None)
+    m.get("rev", {}).pop(f"s{idx}", None)
+    m.get("rev", {}).pop("v", None)
+
+
+async def apply_reject(ctx, m: dict, kind: str, idx: int, uid: int, reason: str, banned: bool = False) -> bool:
+    """Применяет отклонение/бан и пишет игроку причину. Возвращает True, если игрок получил сообщение."""
+    club = esc(m_teams(m)[idx - 1])
+    if kind == "v" and not banned:
+        m.pop("vip", None)
+        m.pop("vip_draft", None)
+        m.pop("vip_ok", None)
+        m.get("rev", {}).pop("v", None)
+        db["await_vip"][str(uid)] = m["id"]
+        save()
+        text, kb = vip_prompt(m, uid, f"❌ <b>Админ отклонил VIP-код.</b>\nПричина: {esc(reason)}")
+    else:
+        revoke_sign(m, idx, uid)
+        save()
+        await refresh_invite(ctx, m)
+        if banned:
+            text, kb = "🚫 Вы заблокированы админом.\n" + (f"Причина: {esc(reason)}" if reason else ""), None
+        else:
+            text = f"❌ <b>Админ отклонил вашу отпись за «{club}».</b>\nПричина: {esc(reason)}"
+            kb = InlineKeyboardMarkup([[Btn("✍️ Отписаться снова", callback_data="signmenu")]])
+    try:
+        await ctx.bot.send_message(uid, text, parse_mode=HTML, reply_markup=kb)
+        return True
+    except Exception:
+        log.exception("Не удалось написать игроку %s", uid)
+        return False
+
+
+async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    admin = q.from_user
+    if not is_admin(admin.id):
+        await q.answer("Только для админов", show_alert=True)
+        return
+    _, act, kind, mid_s, idx_s = q.data.split(":")
+    mid, idx = int(mid_s), int(idx_s)
+    m = find_match(mid)
+    key = "v" if kind == "v" else f"s{idx}"
+    rev = (m or {}).get("rev", {}).get(key)
+    if not m or not rev or rev.get("st") != "pending":
+        await q.answer("Уже обработано или неактуально.", show_alert=True)
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except BadRequest:
+            pass
+        return
+    uid = rev["uid"]
+    base = q.message.text_html
+    who_admin = esc(admin.full_name)
+
+    if act == "a":
+        rev["st"] = "ok"
+        if kind == "v":
+            m["vip_ok"] = True
+        save()
+        await q.answer("Принято")
+        try:
+            await q.edit_message_text(f"{base}\n\n✅ Принял: {who_admin}", parse_mode=HTML, reply_markup=None)
+        except BadRequest:
+            pass
+        if kind == "v":
+            await deliver_vip(ctx, m)
+
+    elif act == "r":
+        await q.answer()
+        try:
+            prompt = await ctx.bot.send_message(
+                q.message.chat_id,
+                f'✍️ <a href="tg://user?id={admin.id}">{who_admin}</a>, ответьте <b>реплаем на это сообщение</b> '
+                "причиной отклонения — я передам её игроку.\n(Можно также написать причину мне в личку.)",
+                parse_mode=HTML,
+                reply_parameters=ReplyParameters(message_id=q.message.message_id),
+            )
+        except Exception:
+            log.exception("Не удалось запросить причину")
+            return
+        ctx.bot_data.setdefault("reasons", {})[admin.id] = {
+            "kind": kind, "mid": mid, "idx": idx, "uid": uid,
+            "chat": q.message.chat_id, "msg_id": q.message.message_id,
+            "prompt_id": prompt.message_id, "text": base,
+        }
+
+    elif act == "b":
+        if is_admin(uid):
+            await q.answer("Нельзя заблокировать админа", show_alert=True)
+            return
+        if uid not in db["banned"]:
+            db["banned"].append(uid)
+        await q.answer("Заблокирован")
+        await apply_reject(ctx, m, kind, idx, uid, "", banned=True)
+        try:
+            await q.edit_message_text(
+                f"{base}\n\n🚫 Заблокировал: {who_admin}",
+                parse_mode=HTML,
+                reply_markup=InlineKeyboardMarkup([[Btn("✅ Разблокировать", callback_data=f"unban:{uid}")]]),
+            )
+        except BadRequest:
+            pass
+
+
+async def finish_reject(update: Update, ctx: ContextTypes.DEFAULT_TYPE, reason: str):
+    """Админ прислал причину отклонения."""
+    admin = update.effective_user
+    info = ctx.bot_data.get("reasons", {}).pop(admin.id, None)
+    if not info:
+        return
+    reason = reason.strip()[:500]
+    m = find_match(info["mid"])
+    key = "v" if info["kind"] == "v" else f"s{info['idx']}"
+    rev = (m or {}).get("rev", {}).get(key)
+    if not m or not rev or rev.get("st") != "pending" or rev.get("uid") != info["uid"]:
+        await update.message.reply_text("Это уже обработано другим админом или неактуально.")
+        return
+    delivered = await apply_reject(ctx, m, info["kind"], info["idx"], info["uid"], reason)
+    try:
+        await ctx.bot.edit_message_text(
+            f"{info['text']}\n\n❌ Отклонил: {esc(admin.full_name)}\nПричина: {esc(reason)}",
+            chat_id=info["chat"],
+            message_id=info["msg_id"],
+            parse_mode=HTML,
+            reply_markup=None,
+        )
+    except BadRequest:
+        pass
+    await update.message.reply_text(
+        "✅ Причина отправлена игроку." if delivered else "⚠️ Отклонено, но игрок не получил сообщение (не запускал бота?)."
+    )
+
+
+async def on_reason_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Реплай админа на запрос причины в группе."""
+    msg = update.message
+    info = ctx.bot_data.get("reasons", {}).get(update.effective_user.id)
+    if not info or not msg.reply_to_message:
+        return
+    if msg.chat_id != info["chat"] or msg.reply_to_message.message_id != info["prompt_id"]:
+        return
+    await finish_reject(update, ctx, msg.text or "")
+
+
 async def on_vip_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Текст в личке от игрока, у которого бот ждёт VIP-код."""
     uid = update.effective_user.id
+    if uid in ctx.bot_data.get("reasons", {}) and is_admin(uid):
+        await finish_reject(update, ctx, update.message.text or "")
+        return
     mid = db["await_vip"].get(str(uid))
     if not mid:
         return
@@ -1345,8 +1552,19 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         m["vip"] = code
         db["await_vip"].pop(str(uid), None)
+        m["vip_ok"] = True
         save()
         await q.answer()
+        if results_chat():
+            m["vip_ok"] = False
+            if await post_review(ctx, m, "v", team_of(m, uid) or 1, uid, code):
+                await show(
+                    update,
+                    "⏳ VIP-код отправлен админам на проверку. После одобрения он уйдёт сопернику.",
+                    BACK_KB,
+                )
+                return
+            m["vip_ok"] = True  # группа недоступна — отправляем как раньше
         if guest:
             await show(update, "⏳ Отправляю код сопернику…", None)
             await deliver_vip(ctx, m)
@@ -1714,8 +1932,10 @@ def main():
     app.add_handler(CommandHandler("roster", cmd_roster))
     app.add_handler(CallbackQueryHandler(on_sign_cb, pattern=r"^(signmenu|dosign:\d+(:\d+)?)$"))
     app.add_handler(CallbackQueryHandler(on_host_cb, pattern=r"^(hh|hy|hn|vc|ve):\d+$"))
+    app.add_handler(CallbackQueryHandler(on_review_cb, pattern=r"^rv:[arb]:[sv]:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(on_ban_cb, pattern=r"^(ban|unban):\d+$"))
     app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|list|settings|admins|teams|bans|lunban:\d+|del:\d+|pub:\d+)$"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS, on_reason_group))
     app.add_handler(MessageHandler(text_only, on_vip_text))
     app.add_error_handler(on_error)
 
