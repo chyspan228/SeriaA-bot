@@ -701,7 +701,10 @@ async def cmd_deladmin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_admins(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id):
+    if not is_admin(update.effective_user.id):
+        return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Эта команда работает только в личных сообщениях с ботом.")
         return
     await update.message.reply_text(admins_text(), parse_mode=HTML)
 
@@ -945,6 +948,9 @@ async def cmd_delsigner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_signers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
+        return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Эта команда работает только в личных сообщениях с ботом.")
         return
     await update.message.reply_text(signers_text(), parse_mode=HTML)
 
