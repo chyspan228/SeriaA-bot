@@ -214,6 +214,12 @@ def results_chat():
     return db.get("results_chat") or _env_chat("RESULTS_CHAT_ID")
 
 
+def tech_chat():
+    """Куда писать автоматический счёт (тех. поражение). Переменная TECH_LOSS_CHAT_ID;
+    если не задана - в чат постов, затем в чат результатов."""
+    return _env_chat("TECH_LOSS_CHAT_ID") or posts_chat() or results_chat()
+
+
 def review_chat():
     """Группа для карточек проверки; если не задана — группа результатов."""
     return db.get("review_chat") or _env_chat("REVIEW_CHAT_ID") or results_chat()
@@ -1697,7 +1703,7 @@ async def check_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime)
             text = f"{t1} 3 - 0 {t2}\nпричина: неотпись."
         else:
             text = f"{t1} 0 - 3 {t2}\nпричина: неотпись."
-        chat = results_chat() or posts_chat()
+        chat = tech_chat()
         try:
             await ctx.bot.send_message(chat, text, parse_mode=HTML)
         except Exception as e:
