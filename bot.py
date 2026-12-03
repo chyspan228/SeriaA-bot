@@ -395,8 +395,9 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         return
     touch(update)
-    if ctx.args and ctx.args[0].startswith("sign_") and ctx.args[0][5:].isdigit():
-        await handle_sign(update, ctx, int(ctx.args[0][5:]))
+    mt = re.fullmatch(r"sign_(\d+)(?:_(\d+))?", ctx.args[0]) if ctx.args else None
+    if mt:
+        await handle_sign(update, ctx, int(mt[1]), int(mt[2]) if mt[2] else None)
         return
     uid = update.effective_user.id
     role = "👑 владелец" if is_owner(uid) else ("🛠 админ" if is_admin(uid) else "игрок")
@@ -1251,8 +1252,12 @@ def sign_expired(m: dict) -> bool:
 def invite_kb(m: dict, bot_username: str):
     if m.get("closed") or m.get("expired"):
         return None
+    # по кнопке на каждую команду матча
     return InlineKeyboardMarkup(
-        [[Btn("✍️ Отписаться", url=f"https://t.me/{bot_username}?start=sign_{m['id']}")]]
+        [
+            [Btn(f"✍️ Отписаться за {t}"[:60], url=f"https://t.me/{bot_username}?start=sign_{m['id']}_{i}")]
+            for i, t in enumerate(m_teams(m), 1)
+        ]
     )
 
 
@@ -1412,9 +1417,20 @@ async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int):
     return note, need_vip
 
 
-async def handle_sign(update: Update, ctx: ContextTypes.DEFAULT_TYPE, mid: int):
-    """Ссылка из приглашения: /start sign_<id> — открывает меню отписи."""
-    await show_sign_menu(update, update.effective_user.id)
+async def handle_sign(update: Update, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int = None):
+    """Ссылка из приглашения: /start sign_<id>_<команда> — отписывает за выбранную команду;
+    /start sign_<id> (старые посты) — открывает меню отписи."""
+    uid = update.effective_user.id
+    if not idx:
+        await show_sign_menu(update, uid)
+        return
+    note, need_vip = await do_sign(uid, ctx, mid, idx)
+    m = find_match(mid)
+    if need_vip and m:
+        text, kb = vip_prompt(m, uid, note)
+        await show(update, text, kb)
+    else:
+        await show_sign_menu(update, uid, note)
 
 
 def open_invites() -> list:
