@@ -1222,10 +1222,19 @@ async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int):
             m["guest_uid"] = uid
     save()
     await refresh_invite(ctx, m)
-    await post_review(ctx, m, "s", idx, uid)
+    posted = await post_review(ctx, m, "s", idx, uid)
     if len(teams) == 2 and key in (1, 2) and idx != key:
         await deliver_vip(ctx, m)
-    return f"✅ Команда «{esc(teams[idx - 1])}» отписалась.", need_vip
+    note = f"✅ Команда «{esc(teams[idx - 1])}» отписалась."
+    if posted:
+        note += "\n⏳ Отпись отправлена админам на проверку."
+        if need_vip:
+            # VIP-код запросим только после того, как админ примет отпись
+            db["await_vip"].pop(str(uid), None)
+            save()
+            need_vip = False
+            note += " После одобрения я попрошу прислать VIP-код."
+    return note, need_vip
 
 
 async def handle_sign(update: Update, ctx: ContextTypes.DEFAULT_TYPE, mid: int):
@@ -1417,6 +1426,15 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             pass
         if kind == "v":
             await deliver_vip(ctx, m)
+        elif m.get("host_uid") == uid and idx == m.get("key") and not m.get("vip"):
+            # отпись хоста принята — теперь просим VIP-код
+            db["await_vip"][str(uid)] = m["id"]
+            save()
+            text, kb = vip_prompt(m, uid, "✅ Админ принял вашу отпись.")
+            try:
+                await ctx.bot.send_message(uid, text, parse_mode=HTML, reply_markup=kb)
+            except Exception:
+                log.exception("Не удалось запросить VIP-код у игрока %s", uid)
 
     elif act == "r":
         await q.answer()
